@@ -100,6 +100,7 @@ pub struct RemoteThreadStoreConfig {
     pub mongo_database: String,
     pub mysql_url: String,
     pub mysql_database: String,
+    pub mysql_auto_create_schema: bool,
     pub redis_url: String,
     pub redis_namespace: String,
     pub redis_acquire_timeout: Duration,
@@ -114,6 +115,7 @@ impl std::fmt::Debug for RemoteThreadStoreConfig {
             .field("mongo_database", &self.mongo_database)
             .field("mysql_url", &"<redacted>")
             .field("mysql_database", &self.mysql_database)
+            .field("mysql_auto_create_schema", &self.mysql_auto_create_schema)
             .field("redis_url", &"<redacted>")
             .field("redis_namespace", &self.redis_namespace)
             .field("redis_acquire_timeout", &self.redis_acquire_timeout)
@@ -146,6 +148,7 @@ impl RemoteThreadStoreConfig {
             mongo_database: valid_identifier("MongoDB database", mongo_database)?,
             mysql_url: required_environment(mysql_url_env)?,
             mysql_database: valid_identifier("MySQL database", mysql_database)?,
+            mysql_auto_create_schema: true,
             redis_url: required_environment(redis_url_env)?,
             redis_namespace: valid_redis_namespace(redis_namespace)?,
             redis_acquire_timeout: Duration::from_millis(acquire_timeout_ms),
@@ -159,6 +162,7 @@ impl RemoteThreadStoreConfig {
         RemoteQueueStoreConfig {
             mysql_url: self.mysql_url.clone(),
             mysql_database: self.mysql_database.clone(),
+            mysql_auto_create_schema: self.mysql_auto_create_schema,
         }
     }
 }
@@ -203,7 +207,7 @@ impl RemoteThreadStore {
         }
     }
 
-    /// Connects to every backing service and provisions the schema once.
+    /// Connects to every backing service and prepares the schema once.
     /// A failed attempt is retried by the next operation.
     async fn clients(&self) -> ThreadStoreResult<&RemoteClients> {
         self.clients
@@ -231,24 +235,33 @@ impl RemoteThreadStore {
                     .await
                     .map_err(|error| internal_context("connect to MySQL", error))?;
                 let database = quoted_identifier(&self.config.mysql_database)?;
-                sqlx::query(AssertSqlSafe(format!(
-                    "CREATE DATABASE IF NOT EXISTS {database}"
-                )))
-                .execute(&mysql)
-                .await
-                .map_err(|error| internal_context("create MySQL database", error))?;
                 let threads_table = format!("{database}.`{THREADS_TABLE}`");
-                sqlx::query(AssertSqlSafe(format!(
-                    "CREATE TABLE IF NOT EXISTS {threads_table} (
-                        thread_id VARCHAR(64) NOT NULL PRIMARY KEY,
-                        thread_json LONGTEXT NOT NULL,
-                        archived_at DATETIME(3) NULL,
-                        next_ordinal BIGINT NOT NULL DEFAULT 0
-                    )"
-                )))
-                .execute(&mysql)
-                .await
-                .map_err(|error| internal_context("create MySQL thread table", error))?;
+                if self.config.mysql_auto_create_schema {
+                    sqlx::query(AssertSqlSafe(format!(
+                        "CREATE DATABASE IF NOT EXISTS {database}"
+                    )))
+                    .execute(&mysql)
+                    .await
+                    .map_err(|error| internal_context("create MySQL database", error))?;
+                    sqlx::query(AssertSqlSafe(format!(
+                        "CREATE TABLE IF NOT EXISTS {threads_table} (
+                            thread_id VARCHAR(64) NOT NULL PRIMARY KEY,
+                            thread_json LONGTEXT NOT NULL,
+                            archived_at DATETIME(3) NULL,
+                            next_ordinal BIGINT NOT NULL DEFAULT 0
+                        )"
+                    )))
+                    .execute(&mysql)
+                    .await
+                    .map_err(|error| internal_context("create MySQL thread table", error))?;
+                } else {
+                    check_mysql_table(
+                        &mysql,
+                        &threads_table,
+                        "thread_id, thread_json, archived_at, next_ordinal",
+                    )
+                    .await?;
+                }
 
                 let redis_client = redis::Client::open(self.config.redis_url.as_str())
                     .map_err(|error| internal_context("parse Redis URL", error))?;
@@ -1010,7 +1023,25 @@ pub(crate) async fn connect_mysql_pool(url: &str) -> Result<MySqlPool, sqlx::Err
         .await
 }
 
-/// Validates a MySQL identifier and returns it backtick-quoted for dynamic DDL.
+/// Checks the required columns and read access for a qualified table without reading rows.
+pub(crate) async fn check_mysql_table(
+    pool: &MySqlPool,
+    table: &str,
+    columns: &str,
+) -> ThreadStoreResult<()> {
+    sqlx::query(AssertSqlSafe(format!("SELECT {columns} FROM {table} LIMIT 0")))
+        .execute(pool)
+        .await
+        .map_err(|error| {
+            internal_context(
+                &format!("validate pre-provisioned MySQL table {table} (check required columns and SELECT access)"),
+                error,
+            )
+        })?;
+    Ok(())
+}
+
+/// Validates a MySQL identifier and returns it backtick-quoted for dynamic SQL.
 pub(crate) fn quoted_identifier(value: &str) -> ThreadStoreResult<String> {
     if is_simple_identifier(value) {
         Ok(format!("`{value}`"))

@@ -4592,6 +4592,11 @@
       "additionalProperties": false,
       "description": "MySQL or MariaDB settings for the remote thread store.",
       "properties": {
+        "auto_create_schema": {
+          "default": true,
+          "description": "Create missing database and tables. Set to false when they are provisioned separately.",
+          "type": "boolean"
+        },
         "database": {
           "description": "Database used for relational app-server state.",
           "type": "string"

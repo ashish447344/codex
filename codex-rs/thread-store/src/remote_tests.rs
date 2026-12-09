@@ -8,12 +8,16 @@ use codex_protocol::protocol::ThreadMemoryMode;
 use pretty_assertions::assert_eq;
 
 use super::*;
+use crate::QueueStore;
+use crate::RemoteQueueStore;
 use crate::ThreadPersistenceMetadata;
 
 // Integration tests run only when these point at disposable services, e.g. the
 // local setup in docs/remote-thread-store.md.
 const TEST_MONGO_URL_ENV: &str = "CODEX_REMOTE_TEST_MONGO_URL";
 const TEST_MYSQL_URL_ENV: &str = "CODEX_REMOTE_TEST_MYSQL_URL";
+const TEST_PROVISIONED_MYSQL_URL_ENV: &str = "CODEX_REMOTE_TEST_MYSQL_PROVISIONED_URL";
+const TEST_PROVISIONED_MYSQL_DATABASE_ENV: &str = "CODEX_REMOTE_TEST_MYSQL_PROVISIONED_DATABASE";
 const TEST_REDIS_URL_ENV: &str = "CODEX_REMOTE_TEST_REDIS_URL";
 
 #[test]
@@ -41,6 +45,7 @@ fn config_resolves_urls_from_named_environment_variables() {
         RemoteQueueStoreConfig {
             mysql_url: path,
             mysql_database: "codex_db".to_string(),
+            mysql_auto_create_schema: true,
         }
     );
 }
@@ -85,6 +90,7 @@ fn config_debug_output_redacts_connection_urls() {
         mongo_database: "codex".to_string(),
         mysql_url: "mysql://user:secret@mysql".to_string(),
         mysql_database: "codex".to_string(),
+        mysql_auto_create_schema: true,
         redis_url: "redis://:secret@redis".to_string(),
         redis_namespace: "codex".to_string(),
         redis_acquire_timeout: Duration::from_secs(1),
@@ -93,6 +99,90 @@ fn config_debug_output_redacts_connection_urls() {
 
     let debug = format!("{config:?}");
     assert!(!debug.contains("secret"), "{debug}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_provisioned_mysql_supports_threads_and_queues_with_crud_grants() {
+    let Some(mut config) = test_config() else {
+        return;
+    };
+    let (Ok(mysql_url), Ok(mysql_database)) = (
+        std::env::var(TEST_PROVISIONED_MYSQL_URL_ENV),
+        std::env::var(TEST_PROVISIONED_MYSQL_DATABASE_ENV),
+    ) else {
+        eprintln!(
+            "skipping CRUD-only test; set {TEST_PROVISIONED_MYSQL_URL_ENV} and \
+             {TEST_PROVISIONED_MYSQL_DATABASE_ENV}"
+        );
+        return;
+    };
+    config.mysql_url = mysql_url;
+    config.mysql_database = mysql_database;
+    config.mysql_auto_create_schema = false;
+
+    let queue = RemoteQueueStore::new(config.queue_store_config());
+    let first = RemoteThreadStore::new(config.clone());
+    let second = RemoteThreadStore::new(config);
+    let thread_id = ThreadId::new();
+    first
+        .create_thread(create_params(thread_id))
+        .await
+        .expect("create thread using the existing tables");
+    first
+        .append_items(AppendThreadItemsParams {
+            thread_id,
+            items: vec![message("user", "keep this in history")],
+        })
+        .await
+        .expect("persist thread history");
+    first
+        .shutdown_thread(thread_id)
+        .await
+        .expect("release the writer lease");
+
+    let history = second
+        .resume_thread(resume_params(thread_id))
+        .await
+        .expect("resume the same thread from another store");
+    assert!(has_canonical_session_header(&history, thread_id));
+    assert_eq!(message_texts(&history), vec!["keep this in history"]);
+
+    let item = queue
+        .enqueue(thread_id, "queued follow-up".to_string())
+        .await
+        .expect("enqueue using the existing tables");
+    let items = queue
+        .list_page(thread_id, /*offset*/ 0, /*limit*/ 10)
+        .await
+        .expect("list queued submission");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, item.id);
+    assert!(queue.delete(thread_id, item.id).await.expect("delete item"));
+    second
+        .delete_thread(DeleteThreadParams { thread_id })
+        .await
+        .expect("delete test thread");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_provisioned_mysql_reports_a_missing_queue_table() {
+    let Some(mut config) = test_config() else {
+        return;
+    };
+    RemoteThreadStore::new(config.clone())
+        .clients()
+        .await
+        .expect("default initialization provisions the database and thread table");
+
+    config.mysql_auto_create_schema = false;
+    let queue = RemoteQueueStore::new(config.queue_store_config());
+    let error = queue
+        .change_version()
+        .await
+        .expect_err("missing queue table fails validation")
+        .to_string();
+    assert!(error.contains("pre-provisioned MySQL table"), "{error}");
+    assert!(error.contains("queued_items"), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -345,6 +435,7 @@ fn test_config() -> Option<RemoteThreadStoreConfig> {
         mongo_database: format!("codex_test_{suffix}"),
         mysql_url,
         mysql_database: format!("codex_test_{suffix}"),
+        mysql_auto_create_schema: true,
         redis_url,
         redis_namespace: format!("codex-test:{suffix}"),
         redis_acquire_timeout: Duration::from_millis(300),

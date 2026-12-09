@@ -95,9 +95,10 @@ class RemoteThreadStoreConfig:
     redis_namespace: str = "codex"
     redis_acquire_timeout_ms: int = 30_000
     redis_lease_ttl_ms: int = 120_000
+    mysql_auto_create_schema: bool = True
 
     def config_overrides(self) -> tuple[str, ...]:
-        return (
+        overrides = (
             'experimental_thread_store.type = "remote"',
             'experimental_thread_store.mongo.url_env = "CODEX_REMOTE_MONGO_URL"',
             f"experimental_thread_store.mongo.database = {json.dumps(self.mongo_database)}",
@@ -108,6 +109,9 @@ class RemoteThreadStoreConfig:
             f"experimental_thread_store.redis.acquire_timeout_ms = {self.redis_acquire_timeout_ms}",
             f"experimental_thread_store.redis.lease_ttl_ms = {self.redis_lease_ttl_ms}",
         )
+        if self.mysql_auto_create_schema:
+            return overrides
+        return (*overrides, "experimental_thread_store.mysql.auto_create_schema = false")
 
     def environment(self) -> dict[str, str]:
         return {

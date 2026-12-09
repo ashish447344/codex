@@ -16,6 +16,7 @@ use crate::MAX_QUEUE_ITEMS;
 use crate::QueueStore;
 use crate::ThreadStoreError;
 use crate::ThreadStoreFuture;
+use crate::remote::check_mysql_table;
 use crate::remote::connect_mysql_pool;
 use crate::remote::quoted_identifier;
 
@@ -24,6 +25,7 @@ use crate::remote::quoted_identifier;
 pub struct RemoteQueueStoreConfig {
     pub mysql_url: String,
     pub mysql_database: String,
+    pub mysql_auto_create_schema: bool,
 }
 
 /// MySQL/MariaDB persistence for ordered, thread-scoped queued submissions.
@@ -48,17 +50,32 @@ impl RemoteQueueStore {
                     .await
                     .map_err(internal)?;
                 let database = quoted_identifier(&self.config.mysql_database)?;
-                sqlx::query(AssertSqlSafe(format!(
-                    "CREATE DATABASE IF NOT EXISTS {database}"
-                )))
-                .execute(&pool)
-                .await
-                .map_err(internal)?;
-                for statement in queue_schema(&database) {
-                    sqlx::query(AssertSqlSafe(statement))
-                        .execute(&pool)
-                        .await
-                        .map_err(internal)?;
+                if self.config.mysql_auto_create_schema {
+                    sqlx::query(AssertSqlSafe(format!(
+                        "CREATE DATABASE IF NOT EXISTS {database}"
+                    )))
+                    .execute(&pool)
+                    .await
+                    .map_err(internal)?;
+                    for statement in queue_schema(&database) {
+                        sqlx::query(AssertSqlSafe(statement))
+                            .execute(&pool)
+                            .await
+                            .map_err(internal)?;
+                    }
+                } else {
+                    for (table, columns) in [
+                        (
+                            "queued_items",
+                            "id, thread_id, payload_json, queue_order, created_at_ms, updated_at_ms",
+                        ),
+                        ("queued_queue_locks", "thread_id"),
+                        ("queued_queue_revisions", "revision, thread_id"),
+                        ("queued_thread_revisions", "thread_id, revision"),
+                    ] {
+                        check_mysql_table(&pool, &format!("{database}.`{table}`"), columns)
+                            .await?;
+                    }
                 }
                 Ok(pool)
             })
@@ -457,6 +474,7 @@ mod tests {
         let store = RemoteQueueStore::new(RemoteQueueStoreConfig {
             mysql_url,
             mysql_database: format!("codex_queue_test_{}", Uuid::now_v7().simple()),
+            mysql_auto_create_schema: true,
         });
         let thread_id = ThreadId::new();
         let start = store.change_version().await.expect("version");

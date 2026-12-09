@@ -31,9 +31,14 @@ lease_ttl_ms = 120000
 ```
 
 The configured MySQL/MariaDB URL must connect to an existing server-level
-database (or omit the database path) and grant permission to create and use
-the named database. The first remote-store operation verifies MongoDB and Redis
-connectivity and creates the listed indexes/tables idempotently. A missing
+database (or omit the database path). By default, the runtime account needs
+`CREATE` on the named database and read/write access to its tables. If database
+migrations provision the schema and tables separately, set
+`experimental_thread_store.mysql.auto_create_schema = false`. In this mode the
+thread and queue stores check the required tables and columns with `SELECT`
+and use the existing schema with CRUD grants.
+The first remote thread-store operation also verifies MongoDB and Redis
+connectivity and ensures the MongoDB history index exists. A missing
 connection variable, an invalid database/namespace name, or an unavailable
 service prevents remote thread operations from starting; Codex never falls
 back to local persistence.
@@ -54,6 +59,9 @@ store = RemoteThreadStoreConfig(
 codex = Codex(CodexConfig(remote_thread_store=store))
 ```
 
+Pass `mysql_auto_create_schema=False` to `RemoteThreadStoreConfig` to use the
+pre-provisioned MariaDB schema.
+
 The SDK passes the URLs to the app-server as `CODEX_REMOTE_MONGO_URL`,
 `CODEX_REMOTE_MYSQL_URL`, and `CODEX_REMOTE_REDIS_URL`, and keeps them out of
 the config's `repr()`. The app-server checks at startup that all three are set
@@ -64,9 +72,8 @@ from an HTTP request, log them, or store them in rollout items.
 
 ## Provisioned resources
 
-The app-server owns the following names. It creates MongoDB indexes and the
-MySQL table on first remote-store use. Redis keys are created only while their
-leases are held.
+The app-server uses the following resources. Redis keys are created only while
+their leases are held.
 
 ### MongoDB
 
@@ -185,3 +192,9 @@ CODEX_REMOTE_TEST_MYSQL_URL="mysql://root:PASSWORD@127.0.0.1:3306" \
 CODEX_REMOTE_TEST_REDIS_URL="redis://127.0.0.1:6379/0" \
 cargo test -p codex-thread-store remote
 ```
+
+To also exercise a pre-provisioned schema, create the listed MariaDB tables
+using a separate provisioning account. Set
+`CODEX_REMOTE_TEST_MYSQL_PROVISIONED_URL` to a user with only `SELECT`, `INSERT`,
+`UPDATE`, and `DELETE` on that disposable schema and set
+`CODEX_REMOTE_TEST_MYSQL_PROVISIONED_DATABASE` to its name.

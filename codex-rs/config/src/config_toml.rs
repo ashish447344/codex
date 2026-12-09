@@ -614,6 +614,9 @@ pub struct RemoteMysqlToml {
     pub url_env: String,
     /// Database used for relational app-server state.
     pub database: String,
+    /// Create missing database and tables. Set to false when they are provisioned separately.
+    #[serde(default = "default_true")]
+    pub auto_create_schema: bool,
 }
 
 /// Redis settings for remote writer ownership and distributed coordination.
@@ -1222,6 +1225,19 @@ command = "   "
                 "model_providers.amazon-bedrock: provider auth.command must not be empty"
             )
         );
+    }
+
+    #[test]
+    fn remote_mysql_schema_creation_is_opt_out() {
+        let parse = |setting: &str| {
+            toml::from_str::<RemoteMysqlToml>(&format!(
+                "url_env = \"MYSQL_URL\"\ndatabase = \"codex\"\n{setting}"
+            ))
+            .expect("valid remote MySQL configuration")
+        };
+
+        assert!(parse("").auto_create_schema);
+        assert!(!parse("auto_create_schema = false").auto_create_schema);
     }
 
     #[test]

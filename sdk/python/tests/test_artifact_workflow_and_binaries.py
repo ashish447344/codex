@@ -9,6 +9,7 @@ import sys
 import tarfile
 import urllib.error
 import zipfile
+from dataclasses import replace
 from email.parser import BytesParser
 from pathlib import Path
 
@@ -1357,6 +1358,12 @@ def test_remote_thread_store_settings_stay_in_child_environment() -> None:
         "experimental_thread_store.redis.acquire_timeout_ms = 30000",
         "experimental_thread_store.redis.lease_ttl_ms = 120000",
     )
+    provisioned = replace(remote, mysql_auto_create_schema=False)
+    assert provisioned.config_overrides() == (
+        *remote.config_overrides(),
+        "experimental_thread_store.mysql.auto_create_schema = false",
+    )
+    assert provisioned.environment() == remote.environment()
 
 
 def test_runtime_path_dir_preserves_windows_path_key(

@@ -23,7 +23,7 @@ use tracing::warn;
 pub fn resolve_remote_thread_store_config(
     remote: &RemoteThreadStoreToml,
 ) -> ThreadStoreResult<RemoteThreadStoreConfig> {
-    RemoteThreadStoreConfig::from_environment(
+    let config = RemoteThreadStoreConfig::from_environment(
         &remote.mongo.url_env,
         remote.mongo.database.clone(),
         &remote.mysql.url_env,
@@ -32,7 +32,11 @@ pub fn resolve_remote_thread_store_config(
         remote.redis.namespace.clone(),
         remote.redis.acquire_timeout_ms,
         remote.redis.lease_ttl_ms,
-    )
+    )?;
+    Ok(RemoteThreadStoreConfig {
+        mysql_auto_create_schema: remote.mysql.auto_create_schema,
+        ..config
+    })
 }
 
 type AdditionalCleanup = dyn Fn(Vec<ThreadId>) -> ThreadStoreFuture<'static, ()> + Send + Sync;

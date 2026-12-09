@@ -647,6 +647,7 @@ pub struct RemoteMongoConfig {
 pub struct RemoteMysqlConfig {
     pub url_env: String,
     pub database: String,
+    pub auto_create_schema: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2682,6 +2683,7 @@ fn thread_store_config(thread_store: Option<ThreadStoreToml>) -> ThreadStoreConf
             mysql: RemoteMysqlConfig {
                 url_env: mysql.url_env,
                 database: mysql.database,
+                auto_create_schema: mysql.auto_create_schema,
             },
             redis: RemoteRedisConfig {
                 url_env: redis.url_env,
