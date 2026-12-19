@@ -1020,7 +1020,21 @@ impl AccountRequestProcessor {
                 payload_v2.error = Some("account changed before sign-in completed".into());
             }
         }
-        if payload_v2.success {
+        let signed_in = payload_v2.success;
+        // With a shared login store, the sign-in only counts once other processes can use it.
+        if payload_v2.success
+            && let Err(err) = self
+                .auth_manager
+                .publish_chatgpt_auth_to_shared_store()
+                .await
+        {
+            tracing::error!("failed to publish ChatGPT login to the shared store: {err}");
+            payload_v2.success = false;
+            payload_v2.error = Some(format!(
+                "Signed in on this machine, but saving the login to Redis failed: {err}"
+            ));
+        }
+        if signed_in {
             self.model_catalog.invalidate().await;
         }
         self.send_account_login_notifications(payload_v2).await;

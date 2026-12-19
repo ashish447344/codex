@@ -110,6 +110,9 @@ prevents dynamic-DDL identifier injection.
 | Key pattern | Purpose | Lifetime |
 | --- | --- | --- |
 | `<namespace>:thread-writer:<thread-id>` | Exclusive writer lease for a live thread. | Configured `lease_ttl_ms`, renewed on persistence boundaries. |
+| `<namespace>:chatgpt-auth:<account-id>:<user-id>` | Shared copy of a ChatGPT login (the exact `auth.json` document). | No expiry; replaced on every login and token refresh. |
+| `<namespace>:chatgpt-auth-lock:<account-id>:<user-id>` | Refresh lock for that login. | 90 seconds, released by its owner after the refresh is published. |
+| `<namespace>:chatgpt-auth-signed-out:<account-id>:<user-id>` | `login_owner_id` of a login that was logged out, so other processes sign out too. | 30 days. |
 
 Leases are acquired with `SET key token NX PX ttl`. Release and renewal use
 owner-token-checked Lua scripts so one process cannot delete or extend a lease
@@ -119,6 +122,47 @@ releases its lease on thread shutdown, discard, and deletion; archive and
 unarchive of a thread that is not loaded take a short-lived lease. A second
 process that resumes a loaded thread waits up to `acquire_timeout_ms` and then
 fails with a conflict.
+
+### Shared ChatGPT login
+
+With the remote store enabled, app-server processes that sign in with ChatGPT
+share that login through Redis, so only one process spends each single-use
+refresh token. The key is the ChatGPT workspace id plus the user id from the
+login's id token; email is not used because it can change and one email can
+belong to several workspaces. API-key logins and externally supplied
+ChatGPT tokens are not shared.
+
+- After a browser or device-code ChatGPT login completes, the app-server writes
+  the new `auth.json` document to Redis. If that write fails, the login is
+  reported as failed (`account/login/completed` with `success: false`), even
+  though `auth.json` was saved locally.
+- Before any token refresh, the app-server reads the Redis copy. If another
+  process already refreshed (different refresh token, newer `last_refresh`),
+  it writes that copy to its local `auth.json` and uses it without calling
+  OpenAI.
+- Otherwise it takes the refresh lock with `SET key owner NX PX 90000`,
+  checks Redis again, refreshes, saves `auth.json`, writes the new document to
+  Redis and releases the lock with an owner-checked script. Processes waiting
+  for the lock poll Redis and adopt the published copy, giving up after 100
+  seconds.
+- If Redis cannot be reached, the refresh fails instead of running without the
+  lock. Requests keep working until the current access token expires.
+- If Redis fails between a successful refresh and the publish, the app-server
+  retries for up to an hour in the background.
+- Logout signs the login out everywhere. Under the refresh lock, the
+  app-server deletes the Redis copy and writes a signed-out marker holding
+  the login's `login_owner_id`, then revokes the tokens with OpenAI and
+  removes the local `auth.json`. If Redis cannot be reached, logout fails and
+  nothing is changed or revoked.
+- Other processes sign themselves out (removing their local `auth.json`,
+  without calling OpenAI) when they see the marker: at their next refresh, or
+  within a minute through a background check that also adopts copies other
+  processes refreshed. A later login of the same account has a new
+  `login_owner_id`, so an old marker does not affect it.
+
+Codex does not restore `auth.json` from Redis on startup. To bring up a new
+process, write the stored value to `$CODEX_HOME/auth.json` before starting the
+app-server: it is the same JSON that Codex writes to disk.
 
 ## Local-storage guarantee and current capability boundary
 

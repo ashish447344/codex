@@ -2197,6 +2197,7 @@ dependencies = [
  "opentelemetry_sdk",
  "pretty_assertions",
  "rcgen",
+ "redis",
  "rmcp",
  "serde",
  "serde_json",

@@ -1,5 +1,9 @@
+mod shared_chatgpt_auth;
 mod workspace_routing;
 mod workspace_switching;
+pub use shared_chatgpt_auth::SharedChatgptAuthFuture;
+pub use shared_chatgpt_auth::SharedChatgptAuthIdentity;
+pub use shared_chatgpt_auth::SharedChatgptAuthStore;
 pub use workspace_switching::WorkspaceLogin;
 pub use workspace_switching::WorkspaceSwitch;
 
@@ -82,6 +86,7 @@ use crate::oauth::RefreshReason;
 use crate::oauth::RefreshTokenGrant;
 use crate::oauth::TokenEncoding;
 use crate::oauth::TokenEndpoint;
+use crate::oauth::generate_state;
 use crate::outbound_proxy::AuthRouteConfig;
 use crate::token_data::AccountOAuthProvenance;
 use crate::token_data::TokenData;
@@ -2222,6 +2227,9 @@ pub struct AuthManager {
     workload_identity_selected: bool,
     auth_route_config: AuthRouteConfig,
     allowed_auth_modes: RwLock<Option<Vec<AuthMode>>>,
+    /// Cross-process copy of a managed ChatGPT login, installed by hosts that share one
+    /// login between processes without a shared disk.
+    shared_chatgpt_auth_store: RwLock<Option<Arc<dyn SharedChatgptAuthStore>>>,
 }
 
 /// Configuration view required to construct a shared [`AuthManager`].
@@ -2379,6 +2387,7 @@ impl AuthManager {
             chatgpt_base_url,
             agent_identity_authapi_base_url,
             refresh_lock: Arc::new(Semaphore::new(/*permits*/ 1)),
+            shared_chatgpt_auth_store: RwLock::new(None),
             unsettled_chatgpt_refresh: Mutex::new(None),
             agent_identity_lock: Semaphore::new(/*permits*/ 1),
             agent_identity_bootstrap_cooldown: Mutex::default(),
@@ -2417,6 +2426,7 @@ impl AuthManager {
             chatgpt_base_url: None,
             agent_identity_authapi_base_url: default_agent_identity_authapi_base_url(),
             refresh_lock: Arc::new(Semaphore::new(/*permits*/ 1)),
+            shared_chatgpt_auth_store: RwLock::new(None),
             unsettled_chatgpt_refresh: Mutex::new(None),
             agent_identity_lock: Semaphore::new(/*permits*/ 1),
             agent_identity_bootstrap_cooldown: Mutex::default(),
@@ -2449,6 +2459,7 @@ impl AuthManager {
             chatgpt_base_url: None,
             agent_identity_authapi_base_url: default_agent_identity_authapi_base_url(),
             refresh_lock: Arc::new(Semaphore::new(/*permits*/ 1)),
+            shared_chatgpt_auth_store: RwLock::new(None),
             unsettled_chatgpt_refresh: Mutex::new(None),
             agent_identity_lock: Semaphore::new(/*permits*/ 1),
             agent_identity_bootstrap_cooldown: Mutex::default(),
@@ -2489,6 +2500,7 @@ impl AuthManager {
                     .to_string(),
             ),
             refresh_lock: Arc::new(Semaphore::new(/*permits*/ 1)),
+            shared_chatgpt_auth_store: RwLock::new(None),
             unsettled_chatgpt_refresh: Mutex::new(None),
             agent_identity_lock: Semaphore::new(/*permits*/ 1),
             agent_identity_bootstrap_cooldown: Mutex::default(),
@@ -2528,6 +2540,7 @@ impl AuthManager {
             chatgpt_base_url: None,
             agent_identity_authapi_base_url: default_agent_identity_authapi_base_url(),
             refresh_lock: Arc::new(Semaphore::new(/*permits*/ 1)),
+            shared_chatgpt_auth_store: RwLock::new(None),
             unsettled_chatgpt_refresh: Mutex::new(None),
             agent_identity_lock: Semaphore::new(/*permits*/ 1),
             agent_identity_bootstrap_cooldown: Mutex::default(),
@@ -3416,6 +3429,23 @@ impl AuthManager {
         tracing::info!("Refreshing token");
 
         let attempted_auth = self.auth_cached();
+        let shared_context = self.shared_chatgpt_context(attempted_auth.as_ref());
+        // Another process may already have refreshed this login. Its copy also replaces
+        // credentials whose own refresh failed permanently here.
+        if let (Some(context), Some(CodexAuth::Chatgpt(chatgpt_auth))) =
+            (shared_context.as_ref(), attempted_auth.as_ref())
+        {
+            match self
+                .reconcile_with_shared_copy(context, chatgpt_auth)
+                .await?
+            {
+                shared_chatgpt_auth::SharedReconcile::Adopted => return Ok(()),
+                shared_chatgpt_auth::SharedReconcile::SignedOutElsewhere => {
+                    return Err(shared_chatgpt_auth::signed_out_elsewhere_error());
+                }
+                shared_chatgpt_auth::SharedReconcile::Unchanged => {}
+            }
+        }
         if let Some(error) = attempted_auth
             .as_ref()
             .and_then(|auth| self.refresh_failure_for_auth(auth))
@@ -3434,12 +3464,25 @@ impl AuthManager {
                             "Token data is not available.",
                         ))
                     })?;
-                    Box::pin(self.refresh_and_persist_chatgpt_token(
-                        chatgpt_auth,
-                        token_data,
-                        reason,
-                    ))
-                    .await
+                    match shared_context {
+                        Some(context) => {
+                            Box::pin(self.refresh_chatgpt_with_shared_store(
+                                context,
+                                chatgpt_auth,
+                                token_data,
+                                reason,
+                            ))
+                            .await
+                        }
+                        None => {
+                            Box::pin(self.refresh_and_persist_chatgpt_token(
+                                chatgpt_auth,
+                                token_data,
+                                reason,
+                            ))
+                            .await
+                        }
+                    }
                 }
                 Some(
                     CodexAuth::ApiKey(_)
@@ -3481,6 +3524,9 @@ impl AuthManager {
 
     pub async fn logout_with_revoke(&self) -> std::io::Result<bool> {
         self.ensure_logout_allowed()?;
+        // A shared login is signed out everywhere: remove the shared copy first, so a store
+        // failure aborts the logout before the tokens are revoked.
+        self.remove_shared_chatgpt_login_for_logout().await?;
         let auth_dot_json = self
             .auth_cached()
             .and_then(|auth| auth.get_current_auth_json());

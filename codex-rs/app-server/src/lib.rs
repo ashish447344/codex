@@ -147,6 +147,7 @@ mod plugin_config_reload;
 mod request_processors;
 mod request_serialization;
 mod server_request_error;
+mod shared_chatgpt_auth_store;
 mod skills_watcher;
 mod startup_warnings;
 mod thread_sample;
@@ -681,9 +682,20 @@ pub async fn run_main_with_transport_options(
     {
         // Fail at startup, with a readable error, when a connection variable is
         // missing or a database/namespace name is invalid.
-        codex_core::resolve_remote_thread_store_config(remote).map_err(|err| {
-            std::io::Error::other(format!("invalid remote thread-store configuration: {err}"))
-        })?;
+        let remote_config =
+            codex_core::resolve_remote_thread_store_config(remote).map_err(|err| {
+                std::io::Error::other(format!("invalid remote thread-store configuration: {err}"))
+            })?;
+        // Processes sharing the remote store share one ChatGPT login through the same Redis,
+        // so only one of them spends each single-use refresh token.
+        auth_manager.set_shared_chatgpt_auth_store(Some(Arc::new(
+            shared_chatgpt_auth_store::RedisSharedChatgptAuthStore::new(
+                remote_config.redis_url,
+                remote_config.redis_namespace,
+            ),
+        )));
+        // Notices a logout on another process within a minute, even while idle.
+        auth_manager.start_shared_chatgpt_login_watch();
         None
     } else {
         let state_db_init = match init_sqlite_state_db_with_fresh_start_on_corruption(&config).await
