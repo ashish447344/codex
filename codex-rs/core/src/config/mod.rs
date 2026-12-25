@@ -4134,6 +4134,16 @@ impl Config {
                 std::io::Error::new(std::io::ErrorKind::NotFound, message)
             })?
             .clone();
+        // xAI, OpenRouter, and Hugging Face have no compiled-in endpoint. Fail at load time
+        // rather than at the first request.
+        if model_provider.requires_configured_base_url()
+            && model_provider.configured_base_url().is_none()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                model_provider.missing_base_url_message(),
+            ));
+        }
 
         let shell_environment_policy = ShellEnvironmentPolicy::from(cfg.shell_environment_policy);
         let allow_login_shell = cfg.allow_login_shell.unwrap_or(true);

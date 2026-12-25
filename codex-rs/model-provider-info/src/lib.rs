@@ -86,13 +86,10 @@ pub const OPENAI_PROVIDER_ID: &str = "openai";
 pub const CHATGPT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 pub const XAI_PROVIDER_NAME: &str = "xAI";
 pub const XAI_PROVIDER_ID: &str = "xai";
-pub const XAI_API_BASE_URL: &str = "https://api.x.ai/v1";
 pub const OPENROUTER_PROVIDER_NAME: &str = "OpenRouter";
 pub const OPENROUTER_PROVIDER_ID: &str = "openrouter";
-pub const OPENROUTER_API_BASE_URL: &str = "https://openrouter.ai/api/v1";
 pub const HUGGINGFACE_PROVIDER_NAME: &str = "Hugging Face";
 pub const HUGGINGFACE_PROVIDER_ID: &str = "huggingface";
-pub const HUGGINGFACE_API_BASE_URL: &str = "https://router.huggingface.co/v1";
 pub const AMAZON_BEDROCK_PROVIDER_NAME: &str = "Amazon Bedrock";
 pub const AMAZON_BEDROCK_PROVIDER_ID: &str = "amazon-bedrock";
 pub const AMAZON_BEDROCK_RUNTIME_PROVIDER_NAME: &str = "Amazon Bedrock Runtime";
@@ -476,6 +473,10 @@ other non-default provider fields are not supported"
 
     /// Builds an API provider with managed residency taking precedence over configured headers.
     pub fn to_api_provider(&self, auth_mode: Option<AuthMode>) -> CodexResult<ApiProvider> {
+        if self.requires_configured_base_url() && self.configured_base_url().is_none() {
+            // Never send these providers' API keys to the OpenAI default endpoint.
+            return Err(CodexErr::InvalidRequest(self.missing_base_url_message()));
+        }
         let default_base_url = if matches!(
             auth_mode,
             Some(
@@ -623,10 +624,11 @@ other non-default provider fields are not supported"
     }
 
     /// Creates the built-in xAI provider so users select it by ID without defining it in config.
+    /// Its endpoint has no default: set `base_url` under `[model_providers.xai]`.
     pub fn create_xai_provider() -> ModelProviderInfo {
         ModelProviderInfo {
             name: XAI_PROVIDER_NAME.into(),
-            base_url: Some(XAI_API_BASE_URL.into()),
+            base_url: None,
             model_catalog_url: None,
             env_key: Some("XAI_API_KEY".into()),
             env_key_instructions: Some(
@@ -659,10 +661,10 @@ other non-default provider fields are not supported"
 
     /// Creates the built-in OpenRouter provider so users select it by ID without defining it in
     /// config. OpenRouter's Responses endpoint is stateless and rejects `store: true`.
+    /// Its endpoint has no default: set `base_url` under `[model_providers.openrouter]`.
     pub fn create_openrouter_provider() -> ModelProviderInfo {
         Self::create_hosted_responses_provider(
             OPENROUTER_PROVIDER_NAME,
-            OPENROUTER_API_BASE_URL,
             "OPENROUTER_API_KEY",
             "Create an API key at https://openrouter.ai/settings/keys and set OPENROUTER_API_KEY in your environment.",
         )
@@ -670,10 +672,10 @@ other non-default provider fields are not supported"
 
     /// Creates the built-in Hugging Face Inference Providers router so users select it by ID
     /// without defining it in config.
+    /// Its endpoint has no default: set `base_url` under `[model_providers.huggingface]`.
     pub fn create_huggingface_provider() -> ModelProviderInfo {
         Self::create_hosted_responses_provider(
             HUGGINGFACE_PROVIDER_NAME,
-            HUGGINGFACE_API_BASE_URL,
             "HF_TOKEN",
             "Create a fine-grained token with the \"Make calls to Inference Providers\" permission at https://huggingface.co/settings/tokens and set HF_TOKEN in your environment.",
         )
@@ -682,13 +684,12 @@ other non-default provider fields are not supported"
     /// Shared shape for hosted gateways that speak the Responses API with a bearer API key.
     fn create_hosted_responses_provider(
         name: &str,
-        base_url: &str,
         env_key: &str,
         env_key_instructions: &str,
     ) -> ModelProviderInfo {
         ModelProviderInfo {
             name: name.into(),
-            base_url: Some(base_url.into()),
+            base_url: None,
             model_catalog_url: None,
             env_key: Some(env_key.into()),
             env_key_instructions: Some(env_key_instructions.into()),
@@ -833,6 +834,46 @@ other non-default provider fields are not supported"
         self.is_xai() || self.is_openrouter() || self.is_huggingface()
     }
 
+    /// Built-in providers whose endpoint is never compiled in and must come from config.toml
+    /// (`[model_providers.<id>] base_url = "..."`).
+    pub fn requires_configured_base_url(&self) -> bool {
+        self.uses_portable_responses_subset()
+    }
+
+    /// The configured endpoint, ignoring blank values.
+    pub fn configured_base_url(&self) -> Option<&str> {
+        self.base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|base_url| !base_url.is_empty())
+    }
+
+    /// Error shown when a provider that has no default endpoint is used without one.
+    pub fn missing_base_url_message(&self) -> String {
+        let provider_id = configured_base_url_provider_id(&self.name).unwrap_or("<provider>");
+        format!(
+            "The {name} model provider has no default base URL. Set `base_url` under \
+`[model_providers.{provider_id}]` in config.toml, or pass \
+`-c model_providers.{provider_id}.base_url=\"<url>\"`.",
+            name = self.name,
+        )
+    }
+
+    /// Checks that a configured entry for a built-in provider without a default endpoint only
+    /// sets `base_url`. Call this on the override before merging it with the built-in provider.
+    pub fn validate_base_url_override(&self) -> Result<(), String> {
+        let unsupported_fields = Self {
+            base_url: None,
+            ..self.clone()
+        };
+        if unsupported_fields != Self::default() {
+            return Err("only supports setting `base_url`; \
+other provider fields are built in and cannot be changed"
+                .to_string());
+        }
+        Ok(())
+    }
+
     pub fn supports_codex_backend_routes(&self) -> bool {
         self.is_openai()
             && self.base_url.as_deref().is_none_or(|base_url| {
@@ -875,6 +916,27 @@ pub const DEFAULT_OLLAMA_PORT: u16 = 11434;
 
 pub const LMSTUDIO_OSS_PROVIDER_ID: &str = "lmstudio";
 pub const OLLAMA_OSS_PROVIDER_ID: &str = "ollama";
+
+/// Built-in providers whose `base_url` must be set in config.toml.
+pub const CONFIGURED_BASE_URL_PROVIDER_IDS: [&str; 3] = [
+    XAI_PROVIDER_ID,
+    OPENROUTER_PROVIDER_ID,
+    HUGGINGFACE_PROVIDER_ID,
+];
+
+/// Whether `provider_id` names a built-in provider whose `base_url` comes only from config.
+pub fn is_configured_base_url_provider_id(provider_id: &str) -> bool {
+    CONFIGURED_BASE_URL_PROVIDER_IDS.contains(&provider_id)
+}
+
+fn configured_base_url_provider_id(provider_name: &str) -> Option<&'static str> {
+    match provider_name {
+        XAI_PROVIDER_NAME => Some(XAI_PROVIDER_ID),
+        OPENROUTER_PROVIDER_NAME => Some(OPENROUTER_PROVIDER_ID),
+        HUGGINGFACE_PROVIDER_NAME => Some(HUGGINGFACE_PROVIDER_ID),
+        _ => None,
+    }
+}
 
 /// Built-in default provider list.
 pub fn built_in_model_providers(
@@ -923,6 +985,7 @@ pub fn built_in_model_providers(
 /// generally overridable. OpenAI allows a catalog URL override, while the
 /// cloud-hosted OpenAI providers allow a limited
 /// set of endpoint, authentication, header, and cloud-specific overrides.
+/// xAI, OpenRouter, and Hugging Face accept only `base_url`, which they require.
 pub fn merge_configured_model_providers(
     mut model_providers: HashMap<String, ModelProviderInfo>,
     configured_model_providers: HashMap<String, ModelProviderInfo>,
@@ -974,6 +1037,13 @@ pub fn merge_configured_model_providers(
             }
         } else if key == GCP_PROVIDER_ID {
             merge_gcp_provider_overrides(model_providers.get_mut(&key), provider)?;
+        } else if is_configured_base_url_provider_id(&key) {
+            provider
+                .validate_base_url_override()
+                .map_err(|message| format!("model_providers.{key} {message}"))?;
+            if let Some(built_in_provider) = model_providers.get_mut(&key) {
+                built_in_provider.base_url = provider.configured_base_url().map(str::to_string);
+            }
         } else {
             model_providers.entry(key).or_insert(provider);
         }

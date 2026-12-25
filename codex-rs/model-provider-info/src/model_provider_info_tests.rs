@@ -393,7 +393,8 @@ fn test_create_xai_provider() {
     let provider = ModelProviderInfo::create_xai_provider();
 
     assert_eq!(provider.name, XAI_PROVIDER_NAME);
-    assert_eq!(provider.base_url.as_deref(), Some(XAI_API_BASE_URL));
+    assert_eq!(provider.base_url, None);
+    assert!(provider.requires_configured_base_url());
     assert_eq!(provider.env_key.as_deref(), Some("XAI_API_KEY"));
     assert!(provider.is_xai());
     assert!(!provider.requires_openai_auth);
@@ -403,22 +404,21 @@ fn test_create_xai_provider() {
 
 #[test]
 fn test_create_openrouter_and_huggingface_providers() {
-    for (provider, name, base_url, env_key) in [
+    for (provider, name, env_key) in [
         (
             ModelProviderInfo::create_openrouter_provider(),
             OPENROUTER_PROVIDER_NAME,
-            OPENROUTER_API_BASE_URL,
             "OPENROUTER_API_KEY",
         ),
         (
             ModelProviderInfo::create_huggingface_provider(),
             HUGGINGFACE_PROVIDER_NAME,
-            HUGGINGFACE_API_BASE_URL,
             "HF_TOKEN",
         ),
     ] {
         assert_eq!(provider.name, name);
-        assert_eq!(provider.base_url.as_deref(), Some(base_url));
+        assert_eq!(provider.base_url, None);
+        assert!(provider.requires_configured_base_url());
         assert_eq!(provider.env_key.as_deref(), Some(env_key));
         assert_eq!(provider.wire_api, WireApi::Responses);
         assert!(provider.uses_portable_responses_subset());
@@ -543,7 +543,7 @@ fn test_built_in_model_providers_include_xai() {
         .expect("xAI provider should be built in");
 
     assert!(xai.is_xai());
-    assert_eq!(xai.base_url.as_deref(), Some(XAI_API_BASE_URL));
+    assert_eq!(xai.base_url, None);
 }
 
 #[test]
@@ -554,18 +554,108 @@ fn test_built_in_model_providers_include_openrouter_and_huggingface() {
         .get(OPENROUTER_PROVIDER_ID)
         .expect("OpenRouter provider should be built in");
     assert!(openrouter.is_openrouter());
-    assert_eq!(
-        openrouter.base_url.as_deref(),
-        Some(OPENROUTER_API_BASE_URL)
-    );
+    assert_eq!(openrouter.base_url, None);
 
     let huggingface = providers
         .get(HUGGINGFACE_PROVIDER_ID)
         .expect("Hugging Face provider should be built in");
     assert!(huggingface.is_huggingface());
+    assert_eq!(huggingface.base_url, None);
+}
+
+#[test]
+fn test_merge_configured_model_providers_sets_required_base_urls() {
+    let configured = std::collections::HashMap::from([
+        (
+            XAI_PROVIDER_ID.to_string(),
+            ModelProviderInfo {
+                base_url: Some("https://xai.example.com/v1".to_string()),
+                ..ModelProviderInfo::default()
+            },
+        ),
+        (
+            OPENROUTER_PROVIDER_ID.to_string(),
+            ModelProviderInfo {
+                base_url: Some("  https://openrouter.example.com/v1  ".to_string()),
+                ..ModelProviderInfo::default()
+            },
+        ),
+    ]);
+
+    let providers = merge_configured_model_providers(
+        built_in_model_providers(/*openai_base_url*/ None),
+        configured,
+    )
+    .expect("base_url overrides should merge");
+
+    let xai = &providers[XAI_PROVIDER_ID];
+    assert_eq!(xai.base_url.as_deref(), Some("https://xai.example.com/v1"));
+    // Built-in identity and auth are kept.
+    assert!(xai.is_xai());
+    assert_eq!(xai.env_key.as_deref(), Some("XAI_API_KEY"));
     assert_eq!(
-        huggingface.base_url.as_deref(),
-        Some(HUGGINGFACE_API_BASE_URL)
+        providers[OPENROUTER_PROVIDER_ID].base_url.as_deref(),
+        Some("https://openrouter.example.com/v1")
+    );
+    assert_eq!(providers[HUGGINGFACE_PROVIDER_ID].base_url, None);
+}
+
+#[test]
+fn test_merge_configured_model_providers_rejects_other_fields_for_required_base_url_providers() {
+    let configured = std::collections::HashMap::from([(
+        HUGGINGFACE_PROVIDER_ID.to_string(),
+        ModelProviderInfo {
+            base_url: Some("https://hf.example.com/v1".to_string()),
+            env_key: Some("OTHER_TOKEN".to_string()),
+            ..ModelProviderInfo::default()
+        },
+    )]);
+
+    let error = merge_configured_model_providers(
+        built_in_model_providers(/*openai_base_url*/ None),
+        configured,
+    )
+    .expect_err("only base_url may be configured");
+
+    assert!(error.starts_with("model_providers.huggingface only supports setting `base_url`"));
+}
+
+#[test]
+fn test_required_base_url_provider_without_base_url_refuses_api_provider() {
+    for provider in [
+        ModelProviderInfo::create_xai_provider(),
+        ModelProviderInfo::create_openrouter_provider(),
+        ModelProviderInfo {
+            base_url: Some("   ".to_string()),
+            ..ModelProviderInfo::create_huggingface_provider()
+        },
+    ] {
+        let error = provider
+            .to_api_provider(/*auth_mode*/ None)
+            .expect_err("missing base_url must not fall back to the OpenAI endpoint");
+        assert_eq!(error.to_string(), provider.missing_base_url_message());
+    }
+
+    let configured = ModelProviderInfo {
+        base_url: Some("https://openrouter.example.com/v1".to_string()),
+        ..ModelProviderInfo::create_openrouter_provider()
+    };
+    assert_eq!(
+        configured
+            .to_api_provider(/*auth_mode*/ None)
+            .expect("configured base_url should be used")
+            .base_url,
+        "https://openrouter.example.com/v1"
+    );
+}
+
+#[test]
+fn test_missing_base_url_message_names_the_config_key() {
+    assert_eq!(
+        ModelProviderInfo::create_xai_provider().missing_base_url_message(),
+        "The xAI model provider has no default base URL. Set `base_url` under \
+`[model_providers.xai]` in config.toml, or pass \
+`-c model_providers.xai.base_url=\"<url>\"`."
     );
 }
 

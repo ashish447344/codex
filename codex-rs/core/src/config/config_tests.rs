@@ -1211,6 +1211,81 @@ region = "us-west-2"
 }
 
 #[tokio::test]
+async fn load_config_requires_base_url_for_hosted_built_in_providers() {
+    for provider_id in ["xai", "openrouter", "huggingface"] {
+        let cfg = toml::from_str::<ConfigToml>(&format!("model_provider = \"{provider_id}\"\n"))
+            .expect("provider selection should deserialize");
+
+        let error = Config::load_from_base_config_with_overrides(
+            cfg,
+            ConfigOverrides::default(),
+            tempdir().expect("tempdir").abs(),
+        )
+        .await
+        .expect_err("a provider without base_url must not load");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("`[model_providers.{provider_id}]`")),
+            "unexpected error: {error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn load_config_applies_hosted_built_in_provider_base_url() {
+    let cfg = toml::from_str::<ConfigToml>(
+        r#"
+model_provider = "openrouter"
+
+[model_providers.openrouter]
+base_url = "https://openrouter.example.com/api/v1"
+"#,
+    )
+    .expect("base_url override should deserialize");
+
+    let config = Config::load_from_base_config_with_overrides(
+        cfg,
+        ConfigOverrides::default(),
+        tempdir().expect("tempdir").abs(),
+    )
+    .await
+    .expect("load config");
+
+    assert_eq!(config.model_provider_id, "openrouter");
+    assert!(config.model_provider.is_openrouter());
+    assert_eq!(
+        config.model_provider.base_url.as_deref(),
+        Some("https://openrouter.example.com/api/v1")
+    );
+    assert_eq!(
+        config.model_provider.env_key.as_deref(),
+        Some("OPENROUTER_API_KEY")
+    );
+}
+
+#[test]
+fn config_toml_rejects_hosted_built_in_provider_fields_other_than_base_url() {
+    let error = toml::from_str::<ConfigToml>(
+        r#"
+[model_providers.xai]
+base_url = "https://xai.example.com/v1"
+env_key = "OTHER_KEY"
+"#,
+    )
+    .expect_err("only base_url may be configured for xAI");
+
+    assert!(
+        error
+            .to_string()
+            .contains("reserved built-in provider IDs: `xai`"),
+        "unexpected error: {error}"
+    );
+}
+
+#[tokio::test]
 async fn load_config_applies_amazon_bedrock_transport_overrides() {
     let cfg = toml::from_str::<ConfigToml>(
         r#"
