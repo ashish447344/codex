@@ -45,6 +45,7 @@ use codex_model_provider_info::OLLAMA_OSS_PROVIDER_ID;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_model_provider_info::OPENROUTER_PROVIDER_ID;
 use codex_model_provider_info::XAI_PROVIDER_ID;
+use codex_model_provider_info::is_configured_base_url_provider_id;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::config_types::ForcedLoginMethod;
 use codex_protocol::config_types::Personality;
@@ -1027,6 +1028,16 @@ pub fn validate_reserved_model_provider_ids(
                         ..Default::default()
                     };
             }
+            // xAI, OpenRouter, and Hugging Face ship without an endpoint; their entry may
+            // only supply `base_url`.
+            if is_configured_base_url_provider_id(key) {
+                let provider = &model_providers[*key];
+                return provider
+                    != &ModelProviderInfo {
+                        base_url: provider.base_url.clone(),
+                        ..Default::default()
+                    };
+            }
             !matches!(
                 key.as_str(),
                 AMAZON_BEDROCK_PROVIDER_ID | AMAZON_BEDROCK_RUNTIME_PROVIDER_ID | GCP_PROVIDER_ID
@@ -1068,6 +1079,7 @@ pub fn validate_model_providers(
             key.as_str(),
             AMAZON_BEDROCK_PROVIDER_ID | AMAZON_BEDROCK_RUNTIME_PROVIDER_ID | GCP_PROVIDER_ID
         ) && key != "openai"
+            && !is_configured_base_url_provider_id(key)
             && provider.name.trim().is_empty()
         {
             return Err(format!(

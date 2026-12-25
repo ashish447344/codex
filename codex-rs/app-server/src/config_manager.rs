@@ -20,6 +20,7 @@ use codex_model_provider_info::AMAZON_BEDROCK_RUNTIME_PROVIDER_ID;
 use codex_model_provider_info::GCP_PROVIDER_ID;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_model_provider_info::built_in_model_providers;
+use codex_model_provider_info::is_configured_base_url_provider_id;
 use codex_model_provider_info::merge_configured_model_providers;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_json_to_toml::json_to_toml;
@@ -381,7 +382,7 @@ impl ConfigManager {
                         | AMAZON_BEDROCK_RUNTIME_PROVIDER_ID
                         | GCP_PROVIDER_ID
                         | OPENAI_PROVIDER_ID
-                ) =>
+                ) || is_configured_base_url_provider_id(&current.model_provider_id) =>
             {
                 // Managed overrides must receive the same built-in defaults as startup config.
                 // OpenAI's inference URL belongs to the retained session, not the catalog override.

@@ -153,6 +153,7 @@ pub use client::X_RESPONSESAPI_INCLUDE_TIMING_METRICS_HEADER;
 pub use codex_protocol::config_types::ModelProviderAuthInfo;
 mod event_mapping;
 pub use codex_prompts as review_prompts;
+mod remote_model_info;
 mod thread_manager;
 mod thread_spawn;
 mod thread_store_builder;

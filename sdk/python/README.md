@@ -27,13 +27,19 @@ this package into the same environment as the official `openai-codex`.
 
 ## Quickstart with xAI
 
-Set `XAI_API_KEY` in your environment, then select the xAI provider:
+Set `XAI_API_KEY` in your environment, then select the xAI provider and its
+endpoint. The built-in providers have no default base URL, so `base_url` is
+required:
 
 ```python
 from openai_codex import Codex, CodexConfig, Sandbox
 
 config = CodexConfig(
-    config_overrides=('model_provider="xai"', 'model="grok-4.7"'),
+    config_overrides=(
+        'model_provider="xai"',
+        'model_providers.xai.base_url="https://api.x.ai/v1"',
+        'model="grok-4.7"',
+    ),
 )
 
 with Codex(config) as codex:
@@ -46,18 +52,22 @@ with Codex(config) as codex:
 
 Both providers ship with a catalog of open-weight coding models (Kimi K3,
 GLM-5.3, DeepSeek V4.1 Flash, MiniMax M3.1 Flash, Qwen3.8, and others). Set
-the provider's key, then select it by ID:
+the provider's key, then select it by ID and set its base URL:
 
-| Provider | `model_provider` | Key variable | Example `model` |
-| --- | --- | --- | --- |
-| OpenRouter | `openrouter` | `OPENROUTER_API_KEY` | `moonshotai/kimi-k3` |
-| Hugging Face Inference Providers | `huggingface` | `HF_TOKEN` | `moonshotai/Kimi-K3` |
+| Provider | `model_provider` | Key variable | Base URL | Example `model` |
+| --- | --- | --- | --- | --- |
+| OpenRouter | `openrouter` | `OPENROUTER_API_KEY` | `https://openrouter.ai/api/v1` | `moonshotai/kimi-k3` |
+| Hugging Face Inference Providers | `huggingface` | `HF_TOKEN` | `https://router.huggingface.co/v1` | `moonshotai/Kimi-K3` |
 
 ```python
 from openai_codex import Codex, CodexConfig, Sandbox
 
 config = CodexConfig(
-    config_overrides=('model_provider="openrouter"', 'model="z-ai/glm-5.3"'),
+    config_overrides=(
+        'model_provider="openrouter"',
+        'model_providers.openrouter.base_url="https://openrouter.ai/api/v1"',
+        'model="z-ai/glm-5.3"',
+    ),
 )
 
 with Codex(config) as codex:
@@ -67,9 +77,19 @@ with Codex(config) as codex:
 ```
 
 The Hugging Face token needs the "Make calls to Inference Providers"
-permission. Both providers use their Responses API endpoints, so
-`openrouter` and `huggingface` are reserved IDs and cannot be redefined under
-`[model_providers]` in `config.toml`.
+permission.
+
+`xai`, `openrouter`, and `huggingface` are built-in IDs. Their
+`[model_providers.<id>]` entry in `config.toml` accepts only `base_url`, which
+must be set for the provider you select; loading the config fails
+without it:
+
+```toml
+model_provider = "openrouter"
+
+[model_providers.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+```
 
 ## Quickstart
 

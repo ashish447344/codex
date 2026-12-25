@@ -184,6 +184,110 @@ fn restore_maps_flat_calls_back_to_namespaced_and_freeform_calls() {
 }
 
 #[test]
+fn restore_undoes_name_decoration_from_open_weight_models() {
+    let names = PortableToolNames::new(&sample_tools());
+
+    for (wire, name, namespace) in [
+        ("functions.exec_command", "exec_command", None),
+        ("exec_command:0", "exec_command", None),
+        ("functions.exec_command:12", "exec_command", None),
+        (" exec_command", "exec_command", None),
+        (
+            "functions.mcp__github__create_issue:0",
+            "create_issue",
+            Some("mcp__github"),
+        ),
+        (
+            "mcp__github.create_issue:3",
+            "create_issue",
+            Some("mcp__github"),
+        ),
+    ] {
+        assert_eq!(
+            names.restore(function_call(wire, None, "{}")),
+            function_call(name, namespace, "{}"),
+            "{wire}"
+        );
+    }
+    let restored = names.restore(function_call(
+        "functions.apply_patch:1",
+        None,
+        r#"{"input":"*** Begin Patch"}"#,
+    ));
+    assert!(matches!(
+        &restored,
+        ResponseItem::CustomToolCall { name, input, .. }
+            if name == "apply_patch" && input == "*** Begin Patch"
+    ));
+    // Names that do not lead to an advertised tool are left for the router to reject.
+    for name in [
+        "functions.rm",
+        "exec_command:x",
+        "exec_command:",
+        "other.exec_command",
+        "create_issue",
+    ] {
+        assert_eq!(
+            names.restore(function_call(name, None, "{}")),
+            function_call(name, None, "{}"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn restore_prefers_an_exact_name_over_a_cleaned_one() {
+    let tools = vec![
+        ToolSpec::Function(function("deploy", "")),
+        ToolSpec::Function(function("deploy:1", "")),
+    ];
+    let names = PortableToolNames::new(&tools);
+
+    assert_eq!(
+        names.restore(function_call("deploy:1", None, "{}")),
+        function_call("deploy:1", None, "{}")
+    );
+    assert_eq!(
+        names.restore(function_call("deploy:2", None, "{}")),
+        function_call("deploy", None, "{}")
+    );
+}
+
+#[test]
+fn restore_accepts_openai_shaped_calls() {
+    let names = PortableToolNames::new(&sample_tools());
+    let custom = |name: &str, namespace: Option<&str>| ResponseItem::CustomToolCall {
+        encrypted_content: None,
+        id: None,
+        status: None,
+        call_id: "call-1".to_string(),
+        name: name.to_string(),
+        namespace: namespace.map(str::to_string),
+        input: "*** Begin Patch".to_string(),
+        internal_chat_message_metadata_passthrough: None,
+    };
+
+    // A blank or default namespace is the same as none.
+    for namespace in [None, Some(""), Some("functions")] {
+        assert_eq!(
+            names.restore(function_call(
+                "apply_patch",
+                namespace,
+                r#"{"input":"*** Begin Patch"}"#
+            )),
+            custom("apply_patch", None)
+        );
+        assert_eq!(
+            names.restore(custom("functions.apply_patch", namespace)),
+            custom("apply_patch", None)
+        );
+    }
+    // Native namespaced calls already have the router's shape.
+    let native = function_call("create_issue", Some("mcp__github"), "{}");
+    assert_eq!(names.restore(native.clone()), native);
+}
+
+#[test]
 fn freeform_input_tolerates_common_argument_shapes() {
     for (arguments, expected) in [
         (r#"{"input":"patch"}"#, "patch"),
@@ -313,4 +417,42 @@ async fn interceptor_restores_streamed_tool_calls() {
         Ok(ResponseEvent::OutputItemDone(ResponseItem::FunctionCall { name, namespace: Some(_), .. }))
             if name == "create_issue"
     ));
+}
+
+#[tokio::test]
+async fn interceptor_fills_in_blank_arguments_only_when_the_call_is_done() {
+    // Only plain functions: there is nothing to flatten, but calls still need cleaning.
+    let names = PortableToolNames::new(&[ToolSpec::Function(function("list_agents", ""))]);
+    assert!(!names.is_empty());
+    let call = || function_call("functions.list_agents:0", None, "");
+    let stream: ModelResponseStream = futures::stream::iter(vec![
+        Ok(ResponseEvent::OutputItemAdded(call())),
+        Ok(ResponseEvent::OutputItemDone(call())),
+    ])
+    .boxed();
+
+    let arguments = names
+        .into_interceptor()
+        .intercept(stream)
+        .map(|event| match event {
+            Ok(ResponseEvent::OutputItemAdded(item) | ResponseEvent::OutputItemDone(item)) => {
+                match item {
+                    ResponseItem::FunctionCall {
+                        name, arguments, ..
+                    } => (name, arguments),
+                    other => panic!("unexpected item {other:?}"),
+                }
+            }
+            other => panic!("unexpected event {other:?}"),
+        })
+        .collect::<Vec<_>>()
+        .await;
+
+    assert_eq!(
+        arguments,
+        vec![
+            ("list_agents".to_string(), String::new()),
+            ("list_agents".to_string(), "{}".to_string()),
+        ]
+    );
 }

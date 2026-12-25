@@ -2,13 +2,15 @@
 //!
 //! Codex advertises tools in OpenAI-specific shapes: `namespace` groups (MCP servers, apps,
 //! sub-agents, skills, clock) and `custom` freeform tools (`apply_patch`). xAI, OpenRouter,
-//! and Hugging Face accept only top-level `function` tools, so this module:
+//! and Hugging Face are sent only top-level `function` tools. (OpenRouter also accepts `custom`
+//! tools but ignores their grammar, so the format has to be in the description.) This module:
 //!
 //! - flattens each namespaced function to a top-level function (`mcp__github__create_issue`),
 //! - wraps each freeform tool in a function that takes one `input` string,
 //! - rewrites replayed history to match those names, and
 //! - restores the provider's function calls to the namespaced or freeform calls the tool
-//!   router dispatches.
+//!   router dispatches, undoing the name decoration open-weight models sometimes add
+//!   (`functions.exec_command:0`).
 //!
 //! Saved history keeps Codex's canonical shapes; only the wire copy changes.
 
@@ -53,6 +55,8 @@ pub(crate) struct PortableToolNames {
     restore: HashMap<String, OriginalTool>,
     /// (namespace, name) of a current tool -> flattened name used on the wire.
     flatten: HashMap<(Option<String>, String), String>,
+    /// Top-level functions, whose names are the same on the wire and in the tool router.
+    functions: HashSet<String>,
 }
 
 impl PortableToolNames {
@@ -65,6 +69,7 @@ impl PortableToolNames {
                 used.insert(function.name.clone());
             }
         }
+        names.functions = used.clone();
         for tool in tools {
             match tool {
                 ToolSpec::Function(_)
@@ -223,62 +228,80 @@ impl PortableToolNames {
         }
     }
 
-    /// Maps a provider function call back to the namespaced or freeform call it stands for.
-    pub(crate) fn restore(&self, item: ResponseItem) -> ResponseItem {
-        let ResponseItem::FunctionCall {
-            encrypted_content,
-            status,
-            id,
+    /// Finds the advertised name that a provider's tool call refers to.
+    ///
+    /// Some open-weight models name calls `functions.<name>:<index>` in their own chat format,
+    /// and not every host strips that. An exact match always wins, and a cleaned name counts
+    /// only if it was advertised, so an unknown tool stays unknown.
+    fn advertised_name<'a>(&self, name: &'a str) -> Option<&'a str> {
+        let trimmed = name.trim();
+        let unprefixed = trimmed
+            .strip_prefix(DEFAULT_FUNCTION_NAMESPACE)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .unwrap_or(trimmed);
+        [
             name,
-            namespace: None,
-            arguments,
-            encrypted_function_args,
-            call_id,
-            internal_chat_message_metadata_passthrough,
-        } = item
+            trimmed,
+            unprefixed,
+            strip_call_index(trimmed),
+            strip_call_index(unprefixed),
+        ]
+        .into_iter()
+        .find(|name| self.functions.contains(*name) || self.restore.contains_key(*name))
+    }
+
+    /// Maps a provider tool call back to the function, namespaced, or freeform call it stands for.
+    pub(crate) fn restore(&self, mut item: ResponseItem) -> ResponseItem {
+        let (ResponseItem::FunctionCall {
+            name, namespace, ..
+        }
+        | ResponseItem::CustomToolCall {
+            name, namespace, ..
+        }) = &mut item
         else {
             return item;
         };
-        let Some(original) = self.restore.get(&name) else {
-            return ResponseItem::FunctionCall {
+        // A blank or default namespace means the same as none. Any other namespace is already
+        // in Codex's own shape.
+        if canonical_namespace(namespace.as_deref()).is_some() {
+            return item;
+        }
+        let Some(advertised) = self.advertised_name(name).map(str::to_string) else {
+            return item;
+        };
+        let original = self.restore.get(&advertised);
+        *name = original.map_or(advertised, |original| original.name.clone());
+        *namespace = original.and_then(|original| original.namespace.clone());
+        if !original.is_some_and(|original| original.freeform) {
+            return item;
+        }
+        match item {
+            ResponseItem::FunctionCall {
                 encrypted_content,
                 status,
                 id,
                 name,
-                namespace: None,
+                namespace,
                 arguments,
-                encrypted_function_args,
+                encrypted_function_args: _,
                 call_id,
                 internal_chat_message_metadata_passthrough,
-            };
-        };
-        if original.freeform {
-            return ResponseItem::CustomToolCall {
+            } => ResponseItem::CustomToolCall {
                 encrypted_content,
                 id,
                 status,
                 call_id,
-                name: original.name.clone(),
-                namespace: original.namespace.clone(),
+                name,
+                namespace,
                 input: freeform_input(&arguments),
                 internal_chat_message_metadata_passthrough,
-            };
-        }
-        ResponseItem::FunctionCall {
-            encrypted_content,
-            status,
-            id,
-            name: original.name.clone(),
-            namespace: original.namespace.clone(),
-            arguments,
-            encrypted_function_args,
-            call_id,
-            internal_chat_message_metadata_passthrough,
+            },
+            item => item,
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.restore.is_empty()
+        self.functions.is_empty() && self.restore.is_empty()
     }
 
     /// Stream adapter that restores tool calls before the rest of Codex sees them.
@@ -296,9 +319,9 @@ impl ModelResponseInterceptor for RestorePortableToolCalls {
         let names = self.names;
         stream
             .map(move |event| match event {
-                Ok(ResponseEvent::OutputItemDone(item)) => {
-                    Ok(ResponseEvent::OutputItemDone(names.restore(item)))
-                }
+                Ok(ResponseEvent::OutputItemDone(item)) => Ok(ResponseEvent::OutputItemDone(
+                    with_json_arguments(names.restore(item)),
+                )),
                 Ok(ResponseEvent::OutputItemAdded(item)) => {
                     Ok(ResponseEvent::OutputItemAdded(names.restore(item)))
                 }
@@ -306,6 +329,29 @@ impl ModelResponseInterceptor for RestorePortableToolCalls {
             })
             .boxed()
     }
+}
+
+/// Removes the call index in `exec_command:0`.
+fn strip_call_index(name: &str) -> &str {
+    match name.rsplit_once(':') {
+        Some((name, index))
+            if !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            name
+        }
+        _ => name,
+    }
+}
+
+/// Replaces blank arguments of a finished function call with an empty object. The call is
+/// replayed in later requests, where providers expect its arguments to be valid JSON.
+fn with_json_arguments(mut item: ResponseItem) -> ResponseItem {
+    if let ResponseItem::FunctionCall { arguments, .. } = &mut item
+        && arguments.trim().is_empty()
+    {
+        *arguments = "{}".to_string();
+    }
+    item
 }
 
 fn canonical_namespace(namespace: Option<&str>) -> Option<String> {

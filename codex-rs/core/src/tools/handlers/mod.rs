@@ -91,6 +91,12 @@ pub(crate) fn parse_arguments<T>(arguments: &str) -> Result<T, FunctionCallError
 where
     T: for<'de> Deserialize<'de>,
 {
+    // Models may send no arguments at all for a tool whose fields are all optional.
+    let arguments = if arguments.trim().is_empty() {
+        "{}"
+    } else {
+        arguments
+    };
     let err = match serde_json::from_str(arguments) {
         Ok(parsed) => return Ok(parsed),
         Err(err) => err,
@@ -700,6 +706,25 @@ mod tests {
             preapproved_permission_profile(&effective, &granted, &tmpdir_context),
             Some(granted)
         );
+    }
+
+    #[test]
+    fn parse_arguments_treats_blank_arguments_as_an_empty_object() {
+        #[derive(Debug, Default, PartialEq, serde::Deserialize)]
+        struct Optional {
+            limit: Option<usize>,
+        }
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct Required {
+            cmd: String,
+        }
+
+        for blank in ["", " \n"] {
+            assert_eq!(parse_arguments::<Optional>(blank), Ok(Optional::default()));
+            // Required fields are still reported to the model.
+            let error = parse_arguments::<Required>(blank).expect_err("cmd is required");
+            assert!(error.to_string().contains("missing field `cmd`"), "{error}");
+        }
     }
 
     #[test]

@@ -80,11 +80,63 @@ their leases are held.
 | Collection | Purpose | Required index |
 | --- | --- | --- |
 | `thread_rollout_items` | Canonical append-only history. Each document maps to exactly one former rollout JSONL line. | Unique `{ thread_id: 1, ordinal: 1 }` |
+| `models` | Optional per-model metadata, managed by you. See [Model metadata](#model-metadata). | Unique `{ model_provider: 1, model: 1 }` |
 
 Each document contains `thread_id`, monotonically increasing `ordinal`, and
 `item_json`, the serialized `RolloutItem`. The unique compound index makes an
 append retry safe and preserves replay order independent of MongoDB object
 IDs.
+
+#### Model metadata
+
+With the remote thread store enabled, Codex looks up the model in the `models`
+collection before it uses the bundled catalog (`xai_models.json`,
+`openrouter_models.json`, `huggingface_models.json`, `models.json`). Without a
+document, a model missing from the bundled catalog gets generic default
+parameters, as before. Local and in-memory thread stores never read MongoDB.
+
+Each document is keyed by the provider ID and the exact model slug. Every other
+field uses the bundled `models.json` field names:
+
+```js
+db.models.insertOne({
+  model_provider: "openrouter",      // provider ID: xai, openrouter, huggingface, or a [model_providers] key
+  model: "qwen/qwen3.8-coder-max",   // exact slug passed as `model`
+  display_name: "Qwen3.8 Coder Max",
+  context_window: 262144,
+  max_context_window: 262144,
+  default_reasoning_level: "high",
+  supported_reasoning_levels: [
+    { effort: "medium", description: "Balanced" },
+    { effort: "high", description: "Deep reasoning" }
+  ],
+  apply_patch_tool_type: "freeform",
+  truncation_policy: { mode: "tokens", limit: 10000 }
+})
+```
+
+- A document can set any subset of fields. Omitted fields keep the bundled
+  entry's value, or the generic defaults when the model is not bundled. Nested
+  objects merge key by key; arrays and `null` replace the value.
+- A document for a bundled model overrides that model's bundled parameters.
+- Session settings such as `model_context_window`, `model_auto_compact_token_limit`
+  and `base_instructions` still take precedence over the document.
+- Whole-number values written by mongosh (stored as doubles) are read as
+  integers.
+- Lookups are cached per process for 60 seconds, so an edit takes effect within
+  a minute without a restart.
+- If MongoDB is unreachable (5 second limit per lookup) or a document does not
+  match the field types, Codex logs a warning and uses the bundled or default
+  parameters.
+- The collection only changes model parameters. It does not add models to the
+  model list returned by `model/list`.
+
+Codex creates the unique `{ model_provider: 1, model: 1 }` index on first use.
+If the runtime account cannot create indexes, create it during provisioning:
+
+```js
+db.models.createIndex({ model_provider: 1, model: 1 }, { unique: true })
+```
 
 ### MySQL or MariaDB
 
